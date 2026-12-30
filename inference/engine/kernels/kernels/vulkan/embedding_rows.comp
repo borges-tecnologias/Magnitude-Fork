@@ -1,0 +1,252 @@
+// embedding_rows: gather one table row per token and decode it with the
+// packet decoders, optionally apply inverse static RHT256/WHT256, times
+// `scale * table_factor` and, with `normalize`, its weightless RMS
+// (`embedding_rows_inverse` reduces the square sum first); published in the
+// activation type and as F32 of that value. One workgroup per token row. The
+// Vulkan form of `metal/embedding_rows.metal`.
+#define KERNEL_A SEISMIC_ELEMENT_A
+#define KERNEL_W0 SEISMIC_TABLE
+#include "lib/core/activation.glsl"
+#include "lib/core/gathered.glsl"
+#include "lib/core/reduce.glsl"
+#include "lib/core/rht.glsl"
+#include <seismic/packets.glsl>
+
+#if ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_BF16 && ELEMENT_KIND(SEISMIC_ELEMENT_A) != ELEMENT_F16
+#error "embedding_rows requires a bf16 or f16 activation"
+#endif
+
+float embedding_table_factor(uint64_t token) {
+    if (SEISMIC_DIM_WS == 1ul) {
+        return element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_TABLE_SCALE));
+    }
+    if (SEISMIC_DIM_WS > 1ul) {
+        return element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_TABLE_SCALE) + token * SEISMIC_TABLE_SCALE_STRIDE_0 * 4ul);
+    }
+    return 1.0;
+}
+
+void embedding_put8(Out target, uint64_t row_base, uint64_t stride, bool vectorized, uint column, vec4 even, vec4 odd) {
+    if (vectorized) {
+        out_put8(target, row_base + uint64_t(column), even, odd);
+    } else {
+        for (uint j = 0u; j < 4u; ++j) {
+            const float e = j == 0u ? even.x : (j == 1u ? even.y : (j == 2u ? even.z : even.w));
+            const float o = j == 0u ? odd.x : (j == 1u ? odd.y : (j == 2u ? odd.z : odd.w));
+            out_put(target, row_base + uint64_t(column + 2u * j) * stride, e);
+            out_put(target, row_base + uint64_t(column + 2u * j + 1u) * stride, o);
+        }
+    }
+}
+
+// With `normalize`, the weightless-RMS inverse of each row's scaled decode
+// (the square sum reduced in a fixed order), stored to the `inverses`
+// scratch. It is a launch of its own: a conditional reduction in the decode
+// launch changes how this driver compiles the F16 round trip there, and with
+// it the unnormalized entry's bits.
+void embedding_rows_inverse() {
+    if (SEISMIC_PARAM_NORMALIZE == 0ul)
+        return;
+    const uint width = uint(SEISMIC_DIM_D);
+    const uint64_t row = gl_WorkGroupID.x;
+    const packets_rows16 geometry = PACKETS_W0_ROWS;
+    const int64_t held = gathered_row(SEISMIC_PTR(SEISMIC_BUFFER_DIRECTORY), SEISMIC_DIRECTORY_STRIDE_0,
+        SEISMIC_DIM_R, SEISMIC_DIM_F, element_i32_index(SEISMIC_PTR(SEISMIC_BUFFER_TOKENS), row * SEISMIC_TOKENS_STRIDE_0));
+    // A row that names no table row reads zeros, whatever its inverse.
+    if (held < 0l)
+        return;
+    const uint64_t table_row = packets_row(SEISMIC_PTR(SEISMIC_BUFFER_TABLE), geometry, uint64_t(held));
+    const float scale = element_word_f32(SEISMIC_PARAM_SCALE) * embedding_table_factor(uint64_t(held));
+    float squares = 0.0;
+#if SEISMIC_STATIC_RHT != 0
+    const uint n_blocks = width >> 8u;
+    const uint half_id = SEISMIC_THREAD >> 5u;
+    const uint lane = SEISMIC_THREAD & 31u;
+    const uint rounds = (n_blocks + 3u) >> 2u;
+    for (uint r = 0u; r < rounds; ++r) {
+        const uint blk = r * 4u + half_id;
+        const bool live = blk < n_blocks;
+        vec4 even = vec4(0.0), odd = vec4(0.0);
+        if (live) {
+            const uint p = blk * 8u + (lane >> 2u);
+            const packets_packet packet = packets_load(PACKETS_W0, table_row, geometry, p, width);
+            packets_exact_values(PACKETS_W0, packet, lane & 3u, even, odd);
+        }
+        RHT_FWHT_256_WARP_INVERSE_MODE(even, odd, SEISMIC_STATIC_RHT, lane);
+        if (live) {
+            even *= scale;
+            odd *= scale;
+            squares = seismic_fma_rn(even.x, even.x, squares);
+            squares = seismic_fma_rn(odd.x, odd.x, squares);
+            squares = seismic_fma_rn(even.y, even.y, squares);
+            squares = seismic_fma_rn(odd.y, odd.y, squares);
+            squares = seismic_fma_rn(even.z, even.z, squares);
+            squares = seismic_fma_rn(odd.z, odd.z, squares);
+            squares = seismic_fma_rn(even.w, even.w, squares);
+            squares = seismic_fma_rn(odd.w, odd.w, squares);
+        }
+    }
+#else
+    // Every invocation's packet rounds, spread by `SEISMIC_THREAD`; one past
+    // the row, or a value past it, adds nothing.
+    const uint packets = (width >> 5) + uint((width & 31u) != 0u);
+    seismic_strided(uint, p, SEISMIC_THREAD, packets, gl_WorkGroupSize.x) {
+        const packets_packet packet = packets_load(PACKETS_W0, table_row, geometry, p, width);
+        [[unroll]] for (uint step = 0u; step < 4u; ++step) {
+            const uint column = 32u * p + 8u * step;
+            if (column < width) {
+                vec4 even, odd;
+                packets_exact_values(PACKETS_W0, packet, step, even, odd);
+                if (column + 8u <= width) {
+                    even *= scale;
+                    odd *= scale;
+                    squares = seismic_fma_rn(even.x, even.x, squares);
+                    squares = seismic_fma_rn(odd.x, odd.x, squares);
+                    squares = seismic_fma_rn(even.y, even.y, squares);
+                    squares = seismic_fma_rn(odd.y, odd.y, squares);
+                    squares = seismic_fma_rn(even.z, even.z, squares);
+                    squares = seismic_fma_rn(odd.z, odd.z, squares);
+                    squares = seismic_fma_rn(even.w, even.w, squares);
+                    squares = seismic_fma_rn(odd.w, odd.w, squares);
+                } else {
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const uint c = column + 2u * j;
+                        const float e = j == 0u ? even.x : (j == 1u ? even.y : (j == 2u ? even.z : even.w));
+                        const float o = j == 0u ? odd.x : (j == 1u ? odd.y : (j == 2u ? odd.z : odd.w));
+                        if (c < width) {
+                            const float v0 = e * scale;
+                            squares = seismic_fma_rn(v0, v0, squares);
+                        }
+                        if (c + 1u < width) {
+                            const float v1 = o * scale;
+                            squares = seismic_fma_rn(v1, v1, squares);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+    REDUCE_GROUP_SUM_INLINE(squares, 0u, squares);
+    if (gl_LocalInvocationID.x == 0u)
+        element_f32_put(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INVERSES) + row * 4ul,
+            inversesqrt(seismic_div_rn(squares, float(width)) + element_word_f32(SEISMIC_PARAM_EPSILON)));
+}
+
+void embedding_rows() {
+    const uint64_t table = SEISMIC_PTR(SEISMIC_BUFFER_TABLE);
+    const uint64_t tokens = SEISMIC_PTR(SEISMIC_BUFFER_TOKENS);
+    const Out embedded = SEISMIC_RESULT_0_OUT;
+    const Out widened = SEISMIC_RESULT_1_OUT;
+    const uint width = uint(SEISMIC_DIM_D);
+    const uint64_t row = gl_WorkGroupID.x;
+    const uint64_t row_base0 = row * SEISMIC_RESULT_0_STRIDE_0;
+    const uint64_t row_base1 = row * SEISMIC_RESULT_1_STRIDE_0;
+    const bool vec0 = SEISMIC_RESULT_0_STRIDE_1 == 1ul && stored_aligned16(out_stored(embedded, row_base0));
+    const bool vec1 = SEISMIC_RESULT_1_STRIDE_1 == 1ul && stored_aligned16(out_stored(widened, row_base1));
+    const packets_rows16 geometry = PACKETS_W0_ROWS;
+    const int64_t held = gathered_row(SEISMIC_PTR(SEISMIC_BUFFER_DIRECTORY), SEISMIC_DIRECTORY_STRIDE_0,
+        SEISMIC_DIM_R, SEISMIC_DIM_F, element_i32_index(tokens, row * SEISMIC_TOKENS_STRIDE_0));
+    // A row that names no table row reads zeros (the whole workgroup's).
+    if (held < 0l) {
+        const uint chunks = width >> 3;
+        const vec4 zeros = vec4(0.0);
+        for (uint c = gl_LocalInvocationID.x; c < chunks; c += gl_WorkGroupSize.x) {
+            const uint column = c * 8u;
+            embedding_put8(embedded, row_base0, SEISMIC_RESULT_0_STRIDE_1, vec0, column, zeros, zeros);
+            embedding_put8(widened, row_base1, SEISMIC_RESULT_1_STRIDE_1, vec1, column, zeros, zeros);
+        }
+        for (uint column = (chunks << 3) + gl_LocalInvocationID.x; column < width; column += gl_WorkGroupSize.x) {
+            out_put(embedded, row_base0 + uint64_t(column) * SEISMIC_RESULT_0_STRIDE_1, 0.0);
+            out_put(widened, row_base1 + uint64_t(column) * SEISMIC_RESULT_1_STRIDE_1, 0.0);
+        }
+        return;
+    }
+    const uint64_t table_row = packets_row(table, geometry, uint64_t(held));
+    const float scale = element_word_f32(SEISMIC_PARAM_SCALE) * embedding_table_factor(uint64_t(held));
+    const bool normalize = SEISMIC_PARAM_NORMALIZE != 0ul;
+    const float inv = normalize ? element_f32_at(SEISMIC_PTR(SEISMIC_BUFFER_SCRATCH_INVERSES) + row * 4ul) : 1.0;
+#if SEISMIC_STATIC_RHT != 0
+    const uint n_blocks = width >> 8u;
+    const uint half_id = SEISMIC_THREAD >> 5u;
+    const uint lane = SEISMIC_THREAD & 31u;
+    const uint rounds = (n_blocks + 3u) >> 2u;
+    for (uint r = 0u; r < rounds; ++r) {
+        const uint blk = r * 4u + half_id;
+        const bool live = blk < n_blocks;
+        vec4 even = vec4(0.0), odd = vec4(0.0);
+        if (live) {
+            const uint p = blk * 8u + (lane >> 2u);
+            const packets_packet packet = packets_load(PACKETS_W0, table_row, geometry, p, width);
+            packets_exact_values(PACKETS_W0, packet, lane & 3u, even, odd);
+        }
+        RHT_FWHT_256_WARP_INVERSE_MODE(even, odd, SEISMIC_STATIC_RHT, lane);
+        if (live) {
+            even *= scale;
+            odd *= scale;
+            if (normalize) {
+                even *= inv;
+                odd *= inv;
+            }
+            even = vec4(
+                element_round(ACTIVATION_A, even.x),
+                element_round(ACTIVATION_A, even.y),
+                element_round(ACTIVATION_A, even.z),
+                element_round(ACTIVATION_A, even.w));
+            odd = vec4(
+                element_round(ACTIVATION_A, odd.x),
+                element_round(ACTIVATION_A, odd.y),
+                element_round(ACTIVATION_A, odd.z),
+                element_round(ACTIVATION_A, odd.w));
+            const uint column = blk * 256u + lane * 8u;
+            embedding_put8(embedded, row_base0, SEISMIC_RESULT_0_STRIDE_1, vec0, column, even, odd);
+            embedding_put8(widened, row_base1, SEISMIC_RESULT_1_STRIDE_1, vec1, column, even, odd);
+        }
+    }
+#else
+    for (uint p = gl_LocalInvocationID.x; p * 32u < width; p += gl_WorkGroupSize.x) {
+        const packets_packet packet = packets_load(PACKETS_W0, table_row, geometry, p, width);
+        [[unroll]] for (uint step = 0u; step < 4u; ++step) {
+            const uint column = 32u * p + 8u * step;
+            if (column < width) {
+                vec4 even, odd;
+                packets_exact_values(PACKETS_W0, packet, step, even, odd);
+                even *= scale;
+                odd *= scale;
+                if (normalize) {
+                    even *= inv;
+                    odd *= inv;
+                }
+                even = vec4(
+                    element_round(ACTIVATION_A, even.x),
+                    element_round(ACTIVATION_A, even.y),
+                    element_round(ACTIVATION_A, even.z),
+                    element_round(ACTIVATION_A, even.w));
+                odd = vec4(
+                    element_round(ACTIVATION_A, odd.x),
+                    element_round(ACTIVATION_A, odd.y),
+                    element_round(ACTIVATION_A, odd.z),
+                    element_round(ACTIVATION_A, odd.w));
+                if (column + 8u <= width) {
+                    embedding_put8(embedded, row_base0, SEISMIC_RESULT_0_STRIDE_1, vec0, column, even, odd);
+                    embedding_put8(widened, row_base1, SEISMIC_RESULT_1_STRIDE_1, vec1, column, even, odd);
+                } else {
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const uint c = column + 2u * j;
+                        const float e = j == 0u ? even.x : (j == 1u ? even.y : (j == 2u ? even.z : even.w));
+                        const float o = j == 0u ? odd.x : (j == 1u ? odd.y : (j == 2u ? odd.z : odd.w));
+                        if (c < width) {
+                            out_put(embedded, row_base0 + uint64_t(c) * SEISMIC_RESULT_0_STRIDE_1, e);
+                            out_put(widened, row_base1 + uint64_t(c) * SEISMIC_RESULT_1_STRIDE_1, e);
+                        }
+                        if (c + 1u < width) {
+                            out_put(embedded, row_base0 + uint64_t(c + 1u) * SEISMIC_RESULT_0_STRIDE_1, o);
+                            out_put(widened, row_base1 + uint64_t(c + 1u) * SEISMIC_RESULT_1_STRIDE_1, o);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+}

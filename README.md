@@ -21,8 +21,10 @@ Claude Code, Codex, Hermes e Pi.
 ## Instalar no Ubuntu/Debian
 
 ```sh
-sudo apt install ./pt-br/dist/magnitude-desktop_<versão>_amd64.deb
+sudo apt install ./magnitude-desktop_<versão>_amd64.deb
 ```
+
+Baixe o `.deb` em [Releases](https://github.com/borges-tecnologias/Magnitude-Fork/releases).
 
 O pacote tem o mesmo nome do oficial (`magnitude-desktop`) e o substitui. Modelos e configurações em `~/.magnitude` são
 mantidos. Na primeira abertura, o app baixa o motor de inferência oficial da mesma versão.
@@ -30,7 +32,8 @@ mantidos. Na primeira abertura, o app baixa o motor de inferência oficial da me
 ## O que muda em relação ao original
 
 - Interface, menus, bandeja e mensagens do aplicativo em português do Brasil.
-- Atualização automática desligada, porque ela instalaria a versão oficial em inglês por cima.
+- Atualização pelas [Releases deste repositório](https://github.com/borges-tecnologias/Magnitude-Fork/releases): o app verifica
+  ao abrir, avisa na tela e o botão **Atualizar** baixa, confere, instala e reabre. Também em Configurações → Atualização.
 - Identificação do fork em Configurações → Sobre e nos dados do pacote.
 
 Continuam em inglês: os comandos de terminal, a [documentação oficial](https://docs.magnitude.dev), as especificações
@@ -53,6 +56,14 @@ pt-br/atualizar.sh               # traz a versão nova e lista apenas as frases 
 ```
 
 O passo a passo está em [AGENTS.md](AGENTS.md); basta pedir ao Claude Code ou ao OpenCode: "verifique se há versão nova".
+
+## Publicar uma versão
+
+```sh
+pt-br/publicar.sh    # compila, assina e cria a Release vX.Y.Z
+```
+
+Exige a chave de assinatura em `~/.config/magnitude-pt-br/`. O aplicativo só instala pacotes assinados com ela.
 
 ## Documentos
 
